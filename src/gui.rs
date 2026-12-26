@@ -121,7 +121,9 @@ impl CamApp {
     pub fn apply_preset_map(&mut self, values: &HashMap<u32, i32>) {
         if let Some(dev) = self.current_dev_path() {
             let dev_str = dev.to_string();
-            for (&cid, &val) in values {
+            let mut pairs: Vec<(u32, i32)> = values.iter().map(|(&cid, &val)| (cid, val)).collect();
+            sort_control_pairs(&mut pairs);
+            for (cid, val) in pairs {
                 self.worker.set_control_async(&dev_str, cid, val);
                 self.slider_values.insert(cid, val);
 
@@ -156,8 +158,8 @@ impl CamApp {
     }
 }
 
-impl eframe::App for CamApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl CamApp {
+    pub fn render_ui_with_probe(&mut self, ctx: &egui::Context) -> Option<bool> {
         // Clear notifications after 5 seconds
         if let Some((_, created, _)) = &self.notification {
             if created.elapsed() > Duration::from_secs(5) {
@@ -165,6 +167,7 @@ impl eframe::App for CamApp {
             }
         }
 
+        let mut wb_slider_enabled = None;
         // Top-level CentralPanel
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
@@ -335,26 +338,32 @@ impl eframe::App for CamApp {
                         let mut val = *self.slider_values.entry(cid).or_insert(info.current);
                         let mut changed = false;
 
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(is_enabled, |ui| {
+                        let row_resp = ui.add_enabled_ui(is_enabled, |ui| {
+                            ui.horizontal(|ui| {
                                 ui.label(format!("{}:", label));
-                            });
 
-                            let val_str = format!("{}", val);
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(egui::RichText::new(val_str).monospace());
+                                let val_str = format!("{}", val);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(egui::RichText::new(val_str).monospace());
 
-                                let slider_width = ui.available_width() - 8.0;
-                                let slider = egui::Slider::new(&mut val, info.min..=info.max)
-                                    .show_value(false)
-                                    .clamp_to_range(true);
+                                    let slider_width = ui.available_width() - 8.0;
+                                    let slider = egui::Slider::new(&mut val, info.min..=info.max)
+                                        .show_value(false)
+                                        .clamp_to_range(true);
 
-                                let resp = ui.add_sized([slider_width, 18.0], slider);
-                                if resp.changed() {
-                                    changed = true;
-                                }
-                            });
+                                    let resp = ui.add_sized([slider_width, 18.0], slider);
+                                    if resp.changed() {
+                                        changed = true;
+                                    }
+                                    resp.enabled()
+                                })
+                                .inner
+                            })
+                            .inner
                         });
+                        if cid == CID_WHITE_BALANCE_TEMP {
+                            wb_slider_enabled = Some(row_resp.inner);
+                        }
 
                         if changed {
                             self.slider_values.insert(cid, val);
@@ -490,6 +499,17 @@ impl eframe::App for CamApp {
                     });
                 });
         }
+        wb_slider_enabled
+    }
+
+    pub fn render_ui(&mut self, ctx: &egui::Context) {
+        let _ = self.render_ui_with_probe(ctx);
+    }
+}
+
+impl eframe::App for CamApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.render_ui(ctx);
     }
 }
 
@@ -529,4 +549,95 @@ pub fn run_gui(initial_dev: Option<String>) -> Result<(), eframe::Error> {
         native_options,
         Box::new(|cc| Ok(Box::new(CamApp::new(cc, initial_dev)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_wb_disables_white_balance_slider_interaction() {
+        let mut controls = HashMap::new();
+        controls.insert(
+            CID_AUTO_WHITE_BALANCE,
+            ControlInfo {
+                cid: CID_AUTO_WHITE_BALANCE,
+                name: "White Balance, Auto".to_string(),
+                ctrl_type: 2,
+                min: 0,
+                max: 1,
+                step: 1,
+                default: 1,
+                current: 1,
+            },
+        );
+        controls.insert(
+            CID_WHITE_BALANCE_TEMP,
+            ControlInfo {
+                cid: CID_WHITE_BALANCE_TEMP,
+                name: "White Balance Temperature".to_string(),
+                ctrl_type: 1,
+                min: 2800,
+                max: 6500,
+                step: 10,
+                default: 4000,
+                current: 4000,
+            },
+        );
+
+        let mut slider_values = HashMap::new();
+        slider_values.insert(CID_WHITE_BALANCE_TEMP, 4000);
+
+        let mut app = CamApp {
+            cameras: vec![CameraDevice {
+                path: "/dev/nonexistent-mock".to_string(),
+                name: "Mock Cam".to_string(),
+                driver: "uvcvideo".to_string(),
+            }],
+            selected_camera_idx: 0,
+            worker: AsyncWorker::new(),
+            controls,
+            slider_values,
+            auto_wb: true,
+            auto_exp: true,
+            anti_flicker: 2,
+            builtin_presets: HashMap::new(),
+            user_profiles: HashMap::new(),
+            selected_preset: "Recommended (Vivid)".to_string(),
+            show_save_dialog: false,
+            new_profile_name: String::new(),
+            notification: None,
+        };
+
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(520.0, 680.0));
+        let mut wb_enabled = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                wb_enabled = app.render_ui_with_probe(ctx);
+            },
+        );
+
+        assert_eq!(
+            wb_enabled,
+            Some(false),
+            "White Balance slider should be disabled while Auto White Balance is on"
+        );
+
+        app.auto_wb = false;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                wb_enabled = app.render_ui_with_probe(ctx);
+            },
+        );
+        assert_eq!(wb_enabled, Some(true));
+    }
 }

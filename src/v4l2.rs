@@ -79,6 +79,11 @@ pub struct ControlInfo {
     pub current: i32,
 }
 
+pub fn is_video_device_name(name: &str) -> bool {
+    name.strip_prefix("video")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub fn list_capture_cameras() -> Vec<CameraDevice> {
     let mut cameras = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
@@ -109,7 +114,7 @@ pub fn list_capture_cameras() -> Vec<CameraDevice> {
             .filter(|p| {
                 p.file_name()
                     .and_then(|f| f.to_str())
-                    .map_or(false, |s| s.starts_with("video") && s[5..].chars().all(|c| c.is_ascii_digit()))
+                    .is_some_and(is_video_device_name)
             })
             .collect();
         dev_paths.sort();
@@ -227,29 +232,62 @@ pub fn query_all_controls(dev_path: &str) -> Vec<ControlInfo> {
     controls
 }
 
+pub fn control_apply_priority(cid: u32) -> u8 {
+    match cid {
+        CID_AUTO_WHITE_BALANCE | CID_EXPOSURE_AUTO => 0,
+        _ => 1,
+    }
+}
+
+pub fn sort_control_pairs(pairs: &mut [(u32, i32)]) {
+    pairs.sort_by_key(|&(cid, _)| (control_apply_priority(cid), cid));
+}
+
+type PendingControlMap = HashMap<(String, u32), i32>;
+
+fn drain_sorted_controls(queue: &mut PendingControlMap) -> Vec<((String, u32), i32)> {
+    let mut pending: Vec<((String, u32), i32)> = queue.drain().collect();
+    pending.sort_by(|((dev_a, cid_a), _), ((dev_b, cid_b), _)| {
+        dev_a
+            .cmp(dev_b)
+            .then_with(|| control_apply_priority(*cid_a).cmp(&control_apply_priority(*cid_b)))
+            .then_with(|| cid_a.cmp(cid_b))
+    });
+    pending
+}
+
 #[derive(Clone)]
 pub struct AsyncWorker {
-    state: Arc<(Mutex<HashMap<(String, u32), i32>>, Condvar)>,
+    state: Arc<(Mutex<PendingControlMap>, Condvar)>,
 }
 
 impl AsyncWorker {
     pub fn new() -> Self {
+        Self::with_writer(|dev, cid, val| {
+            set_control(dev, cid, val);
+        })
+    }
+
+    pub fn with_writer<F>(mut write_fn: F) -> Self
+    where
+        F: FnMut(&str, u32, i32) + Send + 'static,
+    {
         let state = Arc::new((Mutex::new(HashMap::new()), Condvar::new()));
         let worker_state = Arc::clone(&state);
 
         thread::spawn(move || {
             let (lock, cvar) = &*worker_state;
             loop {
-                let pending: Vec<((String, u32), i32)> = {
+                let pending = {
                     let mut queue = lock.lock().unwrap();
                     while queue.is_empty() {
                         queue = cvar.wait(queue).unwrap();
                     }
-                    queue.drain().collect()
+                    drain_sorted_controls(&mut queue)
                 };
 
                 for ((dev, cid), val) in pending {
-                    set_control(&dev, cid, val);
+                    write_fn(&dev, cid, val);
                     thread::sleep(std::time::Duration::from_millis(8));
                 }
             }
@@ -264,5 +302,70 @@ impl AsyncWorker {
             queue.insert((dev_path.to_string(), cid), val);
             cvar.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_device_name_requires_numeric_suffix() {
+        assert!(is_video_device_name("video0"));
+        assert!(is_video_device_name("video12"));
+        assert!(!is_video_device_name("video"));
+        assert!(!is_video_device_name("video0a"));
+    }
+
+    #[test]
+    fn async_worker_applies_auto_controls_before_manual_values() {
+        use std::sync::{mpsc, Mutex as StdMutex};
+
+        let mut map = HashMap::new();
+        map.insert(("/dev/video0".to_string(), CID_WHITE_BALANCE_TEMP), 5200);
+        map.insert(("/dev/video0".to_string(), CID_AUTO_WHITE_BALANCE), 0);
+        map.insert(("/dev/video0".to_string(), CID_EXPOSURE_ABSOLUTE), 250);
+        map.insert(("/dev/video0".to_string(), CID_EXPOSURE_AUTO), 1);
+        let drained: Vec<u32> = drain_sorted_controls(&mut map)
+            .into_iter()
+            .map(|((_, cid), _)| cid)
+            .collect();
+        let awb_pos = drained.iter().position(|&c| c == CID_AUTO_WHITE_BALANCE).unwrap();
+        let wb_pos = drained.iter().position(|&c| c == CID_WHITE_BALANCE_TEMP).unwrap();
+        let aexp_pos = drained.iter().position(|&c| c == CID_EXPOSURE_AUTO).unwrap();
+        let exp_pos = drained.iter().position(|&c| c == CID_EXPOSURE_ABSOLUTE).unwrap();
+        assert!(awb_pos < wb_pos);
+        assert!(aexp_pos < exp_pos);
+
+        // Also verify AsyncWorker thread actually drains in sorted order when queued together.
+        let log: Arc<StdMutex<Vec<(u32, i32)>>> = Arc::new(StdMutex::new(Vec::new()));
+        let log_clone = Arc::clone(&log);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = AsyncWorker::with_writer(move |_dev, cid, val| {
+            let mut entries = log_clone.lock().unwrap();
+            entries.push((cid, val));
+            if entries.len() == 4 {
+                let _ = done_tx.send(entries.clone());
+            }
+        });
+        {
+            let (lock, cvar) = &*worker.state;
+            let mut queue = lock.lock().unwrap();
+            queue.insert(("/dev/video0".to_string(), CID_WHITE_BALANCE_TEMP), 5200);
+            queue.insert(("/dev/video0".to_string(), CID_EXPOSURE_ABSOLUTE), 250);
+            queue.insert(("/dev/video0".to_string(), CID_AUTO_WHITE_BALANCE), 0);
+            queue.insert(("/dev/video0".to_string(), CID_EXPOSURE_AUTO), 1);
+            cvar.notify_one();
+        }
+        let recorded: Vec<u32> = done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .into_iter()
+            .map(|(cid, _)| cid)
+            .collect();
+        assert!(recorded.iter().position(|&c| c == CID_AUTO_WHITE_BALANCE).unwrap()
+            < recorded.iter().position(|&c| c == CID_WHITE_BALANCE_TEMP).unwrap());
+        assert!(recorded.iter().position(|&c| c == CID_EXPOSURE_AUTO).unwrap()
+            < recorded.iter().position(|&c| c == CID_EXPOSURE_ABSOLUTE).unwrap());
     }
 }
