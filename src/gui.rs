@@ -121,7 +121,9 @@ impl CamApp {
     pub fn apply_preset_map(&mut self, values: &HashMap<u32, i32>) {
         if let Some(dev) = self.current_dev_path() {
             let dev_str = dev.to_string();
-            for (&cid, &val) in values {
+            let mut pairs: Vec<(u32, i32)> = values.iter().map(|(&cid, &val)| (cid, val)).collect();
+            sort_control_pairs(&mut pairs);
+            for (cid, val) in pairs {
                 self.worker.set_control_async(&dev_str, cid, val);
                 self.slider_values.insert(cid, val);
 

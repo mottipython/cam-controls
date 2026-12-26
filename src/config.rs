@@ -30,18 +30,18 @@ const PRESETS: &[(&str, &[(u32, i32)])] = &[
     ]),
     ("Daylight / Office", &[
         (CID_SATURATION, 50), (CID_CONTRAST, 40), (CID_BRIGHTNESS, 124),
-        (CID_SHARPNESS, 26), (CID_GAIN, 24), (CID_WHITE_BALANCE_TEMP, 5200),
-        (CID_AUTO_WHITE_BALANCE, 0), (CID_EXPOSURE_AUTO, 3), (CID_POWER_LINE_FREQ, 2),
+        (CID_SHARPNESS, 26), (CID_GAIN, 24), (CID_AUTO_WHITE_BALANCE, 0),
+        (CID_WHITE_BALANCE_TEMP, 5200), (CID_EXPOSURE_AUTO, 3), (CID_POWER_LINE_FREQ, 2),
     ]),
     ("Night / Warm Lamp", &[
         (CID_SATURATION, 54), (CID_CONTRAST, 44), (CID_BRIGHTNESS, 134),
-        (CID_SHARPNESS, 28), (CID_GAIN, 36), (CID_WHITE_BALANCE_TEMP, 3800),
-        (CID_AUTO_WHITE_BALANCE, 0), (CID_EXPOSURE_AUTO, 3), (CID_POWER_LINE_FREQ, 2),
+        (CID_SHARPNESS, 28), (CID_GAIN, 36), (CID_AUTO_WHITE_BALANCE, 0),
+        (CID_WHITE_BALANCE_TEMP, 3800), (CID_EXPOSURE_AUTO, 3), (CID_POWER_LINE_FREQ, 2),
     ]),
     ("Cool / Studio", &[
         (CID_SATURATION, 58), (CID_CONTRAST, 46), (CID_BRIGHTNESS, 128),
-        (CID_SHARPNESS, 30), (CID_GAIN, 32), (CID_WHITE_BALANCE_TEMP, 6200),
-        (CID_AUTO_WHITE_BALANCE, 0), (CID_EXPOSURE_AUTO, 3), (CID_POWER_LINE_FREQ, 2),
+        (CID_SHARPNESS, 30), (CID_GAIN, 32), (CID_AUTO_WHITE_BALANCE, 0),
+        (CID_WHITE_BALANCE_TEMP, 6200), (CID_EXPOSURE_AUTO, 3), (CID_POWER_LINE_FREQ, 2),
     ]),
 ];
 
@@ -124,17 +124,29 @@ pub fn save_startup_default(dev_path: &str) -> Result<String, String> {
     Ok("Settings saved as startup default. Autostart enabled!".to_string())
 }
 
+pub fn apply_saved_state_with<F>(saved_state: &HashMap<String, i32>, mut apply: F)
+where
+    F: FnMut(u32, i32),
+{
+    let mut pairs: Vec<(u32, i32)> = saved_state
+        .iter()
+        .filter_map(|(cid_str, &val)| cid_str.parse::<u32>().ok().map(|cid| (cid, val)))
+        .collect();
+    sort_control_pairs(&mut pairs);
+    for (cid, val) in pairs {
+        apply(cid, val);
+    }
+}
+
 pub fn restore_startup_defaults() {
     let path = get_startup_file();
     if let Ok(data) = fs::read_to_string(path) {
         if let Ok(saved_state) = serde_json::from_str::<HashMap<String, i32>>(&data) {
             let cameras = list_capture_cameras();
             for cam in cameras {
-                for (cid_str, val) in &saved_state {
-                    if let Ok(cid) = cid_str.parse::<u32>() {
-                        set_control(&cam.path, cid, *val);
-                    }
-                }
+                apply_saved_state_with(&saved_state, |cid, val| {
+                    set_control(&cam.path, cid, val);
+                });
             }
         }
     }
@@ -170,4 +182,43 @@ pub fn fix_microphone() -> Result<String, String> {
         .status();
 
     Ok("Microphone sample rate locked to 16000 Hz.\nPipeWire restarted!".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn presets_put_auto_controls_before_manual_values() {
+        for &(name, pairs) in PRESETS {
+            let cids: Vec<u32> = pairs.iter().map(|&(cid, _)| cid).collect();
+            if let (Some(auto_pos), Some(wb_pos)) = (
+                cids.iter().position(|&c| c == CID_AUTO_WHITE_BALANCE),
+                cids.iter().position(|&c| c == CID_WHITE_BALANCE_TEMP),
+            ) {
+                assert!(auto_pos < wb_pos, "preset '{name}' writes WB before AWB");
+            }
+            if let (Some(auto_pos), Some(exp_pos)) = (
+                cids.iter().position(|&c| c == CID_EXPOSURE_AUTO),
+                cids.iter().position(|&c| c == CID_EXPOSURE_ABSOLUTE),
+            ) {
+                assert!(auto_pos < exp_pos, "preset '{name}' writes exp before auto-exp");
+            }
+        }
+    }
+
+    #[test]
+    fn restore_startup_applies_auto_controls_before_manual_values() {
+        let mut saved = HashMap::new();
+        saved.insert(CID_WHITE_BALANCE_TEMP.to_string(), 4500);
+        saved.insert(CID_AUTO_WHITE_BALANCE.to_string(), 0);
+        saved.insert(CID_EXPOSURE_ABSOLUTE.to_string(), 200);
+        saved.insert(CID_EXPOSURE_AUTO.to_string(), 1);
+        let mut written = Vec::new();
+        apply_saved_state_with(&saved, |cid, _| written.push(cid));
+        assert!(written.iter().position(|&c| c == CID_AUTO_WHITE_BALANCE).unwrap()
+            < written.iter().position(|&c| c == CID_WHITE_BALANCE_TEMP).unwrap());
+        assert!(written.iter().position(|&c| c == CID_EXPOSURE_AUTO).unwrap()
+            < written.iter().position(|&c| c == CID_EXPOSURE_ABSOLUTE).unwrap());
+    }
 }
