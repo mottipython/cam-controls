@@ -79,6 +79,11 @@ pub struct ControlInfo {
     pub current: i32,
 }
 
+pub fn is_video_device_name(name: &str) -> bool {
+    name.strip_prefix("video")
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
 pub fn list_capture_cameras() -> Vec<CameraDevice> {
     let mut cameras = Vec::new();
     let mut seen_paths = std::collections::HashSet::new();
@@ -109,7 +114,7 @@ pub fn list_capture_cameras() -> Vec<CameraDevice> {
             .filter(|p| {
                 p.file_name()
                     .and_then(|f| f.to_str())
-                    .map_or(false, |s| s.starts_with("video") && s[5..].chars().all(|c| c.is_ascii_digit()))
+                    .map_or(false, is_video_device_name)
             })
             .collect();
         dev_paths.sort();
@@ -264,5 +269,18 @@ impl AsyncWorker {
             queue.insert((dev_path.to_string(), cid), val);
             cvar.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_device_name_requires_numeric_suffix() {
+        assert!(is_video_device_name("video0"));
+        assert!(is_video_device_name("video12"));
+        assert!(!is_video_device_name("video"));
+        assert!(!is_video_device_name("video0a"));
     }
 }
